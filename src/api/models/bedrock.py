@@ -1,6 +1,7 @@
 import base64
 import json
 import logging
+import threading
 import time
 from abc import ABC
 from typing import AsyncIterable, Iterable, Literal
@@ -48,6 +49,7 @@ from api.setting import (
     ENABLE_CROSS_REGION_INFERENCE,
     ENABLE_APPLICATION_INFERENCE_PROFILES,
     ENABLE_PROMPT_CACHING,
+    MODEL_LIST_CACHE_TTL,
 )
 
 logger = logging.getLogger(__name__)
@@ -90,6 +92,12 @@ ENCODER = tiktoken.get_encoding("cl100k_base")
 # This enables feature detection for all profile types without pattern matching
 profile_metadata = {}
 
+# Cached foundation-model / inference-profile catalog served by GET /models.
+bedrock_model_list = {}
+_model_list_lock = threading.Lock()
+# 0 means the cache is immediately stale (e.g. import-time fallback).
+_model_list_cached_at = 0.0
+
 # Models that don't support both temperature and topP simultaneously
 # When both are provided, temperature takes precedence and topP is removed
 TEMPERATURE_TOPP_CONFLICT_MODELS = {
@@ -107,115 +115,156 @@ NO_ASSISTANT_PREFILL_MODELS = {
 }
 
 
-def list_bedrock_models() -> dict:
-    """Automatically getting a list of supported models.
+def list_bedrock_models() -> tuple[dict, dict]:
+    """Fetch supported models from Bedrock without mutating globals.
 
-    Returns a model list combines:
+    Returns:
+        (model_list, profile_metadata) combining:
         - ON_DEMAND models.
         - Cross-Region Inference Profiles (if enabled via Env)
         - Application Inference Profiles (if enabled via Env)
+
+    Raises on Bedrock API failure so callers can keep a previous catalog.
     """
     model_list = {}
-    try:
-        if ENABLE_CROSS_REGION_INFERENCE:
-            # List system defined inference profile IDs and store underlying model mapping
-            paginator = bedrock_client.get_paginator('list_inference_profiles')
-            for page in paginator.paginate(maxResults=1000, typeEquals="SYSTEM_DEFINED"):
-                for profile in page["inferenceProfileSummaries"]:
-                    profile_id = profile.get("inferenceProfileId")
-                    if not profile_id:
-                        continue
+    new_profile_metadata = {}
 
-                    # Extract underlying model from first model in the profile
-                    models = profile.get("models", [])
-                    if models:
-                        model_arn = models[0].get("modelArn", "")
-                        if model_arn:
-                            # Extract foundation model ID from ARN
-                            model_id = model_arn.split('/')[-1]
-                            profile_metadata[profile_id] = {
-                                "underlying_model_id": model_id,
-                                "profile_type": "SYSTEM_DEFINED",
-                            }
+    if ENABLE_CROSS_REGION_INFERENCE:
+        # List system defined inference profile IDs and store underlying model mapping
+        paginator = bedrock_client.get_paginator("list_inference_profiles")
+        for page in paginator.paginate(maxResults=1000, typeEquals="SYSTEM_DEFINED"):
+            for profile in page["inferenceProfileSummaries"]:
+                profile_id = profile.get("inferenceProfileId")
+                if not profile_id:
+                    continue
 
-        if ENABLE_APPLICATION_INFERENCE_PROFILES:
-            # List application defined inference profile IDs and create mapping
-            paginator = bedrock_client.get_paginator('list_inference_profiles')
-            for page in paginator.paginate(maxResults=1000, typeEquals="APPLICATION"):
-                for profile in page["inferenceProfileSummaries"]:
-                    try:
-                        profile_arn = profile.get("inferenceProfileArn")
-                        if not profile_arn:
-                            continue
-
-                        # Process all models in the profile
-                        models = profile.get("models", [])
-                        if not models:
-                            logger.warning(f"Application profile {profile_arn} has no models")
-                            continue
-
-                        # Take first model - all models in array are same type (regional instances)
-                        first_model = models[0]
-                        model_arn = first_model.get("modelArn", "")
-                        if not model_arn:
-                            continue
-
-                        # Extract model ID from ARN (works for both foundation models and cross-region profiles)
-                        model_id = model_arn.split('/')[-1] if '/' in model_arn else model_arn
-
-                        # Store in unified profile metadata for feature detection
-                        profile_metadata[profile_arn] = {
+                # Extract underlying model from first model in the profile
+                models = profile.get("models", [])
+                if models:
+                    model_arn = models[0].get("modelArn", "")
+                    if model_arn:
+                        # Extract foundation model ID from ARN
+                        model_id = model_arn.split("/")[-1]
+                        new_profile_metadata[profile_id] = {
                             "underlying_model_id": model_id,
-                            "profile_type": "APPLICATION",
-                            "profile_name": profile.get("inferenceProfileName", ""),
+                            "profile_type": "SYSTEM_DEFINED",
                         }
-                    except Exception as e:
-                        logger.warning(f"Error processing application profile: {e}")
+
+    if ENABLE_APPLICATION_INFERENCE_PROFILES:
+        # List application defined inference profile IDs and create mapping
+        paginator = bedrock_client.get_paginator("list_inference_profiles")
+        for page in paginator.paginate(maxResults=1000, typeEquals="APPLICATION"):
+            for profile in page["inferenceProfileSummaries"]:
+                try:
+                    profile_arn = profile.get("inferenceProfileArn")
+                    if not profile_arn:
                         continue
 
-        # List foundation models, only cares about text outputs here.
-        response = bedrock_client.list_foundation_models(byOutputModality="TEXT")
+                    # Process all models in the profile
+                    models = profile.get("models", [])
+                    if not models:
+                        logger.warning(f"Application profile {profile_arn} has no models")
+                        continue
 
-        for model in response["modelSummaries"]:
-            model_id = model.get("modelId", "N/A")
-            stream_supported = model.get("responseStreamingSupported", True)
-            status = model["modelLifecycle"].get("status", "ACTIVE")
+                    # Take first model - all models in array are same type (regional instances)
+                    first_model = models[0]
+                    model_arn = first_model.get("modelArn", "")
+                    if not model_arn:
+                        continue
 
-            # currently, use this to filter out rerank models and legacy models
-            if not stream_supported or status not in ["ACTIVE", "LEGACY"]:
-                continue
+                    # Extract model ID from ARN (works for both foundation models and cross-region profiles)
+                    model_id = model_arn.split("/")[-1] if "/" in model_arn else model_arn
 
-            inference_types = model.get("inferenceTypesSupported", [])
-            input_modalities = model["inputModalities"]
-            # Add on-demand model list
-            if "ON_DEMAND" in inference_types:
-                model_list[model_id] = {"modalities": input_modalities}
+                    # Store in unified profile metadata for feature detection
+                    new_profile_metadata[profile_arn] = {
+                        "underlying_model_id": model_id,
+                        "profile_type": "APPLICATION",
+                        "profile_name": profile.get("inferenceProfileName", ""),
+                    }
+                except Exception as e:
+                    logger.warning(f"Error processing application profile: {e}")
+                    continue
 
-            # Add all inference profiles (cross-region and application) for this model
-            for profile_id, metadata in profile_metadata.items():
-                if metadata.get("underlying_model_id") == model_id:
-                    model_list[profile_id] = {"modalities": input_modalities}
+    # List foundation models, only cares about text outputs here.
+    response = bedrock_client.list_foundation_models(byOutputModality="TEXT")
 
-    except Exception as e:
-        logger.error(f"Unable to list models: {str(e)}")
+    for model in response["modelSummaries"]:
+        model_id = model.get("modelId", "N/A")
+        stream_supported = model.get("responseStreamingSupported", True)
+        status = model["modelLifecycle"].get("status", "ACTIVE")
+
+        # currently, use this to filter out rerank models and legacy models
+        if not stream_supported or status not in ["ACTIVE", "LEGACY"]:
+            continue
+
+        inference_types = model.get("inferenceTypesSupported", [])
+        input_modalities = model["inputModalities"]
+        # Add on-demand model list
+        if "ON_DEMAND" in inference_types:
+            model_list[model_id] = {"modalities": input_modalities}
+
+        # Add all inference profiles (cross-region and application) for this model
+        for profile_id, metadata in new_profile_metadata.items():
+            if metadata.get("underlying_model_id") == model_id:
+                model_list[profile_id] = {"modalities": input_modalities}
 
     if not model_list:
         # In case stack not updated.
         model_list[DEFAULT_MODEL] = {"modalities": ["TEXT", "IMAGE"]}
 
-    return model_list
+    return model_list, new_profile_metadata
 
 
-# Initialize the model list.
-bedrock_model_list = list_bedrock_models()
+def get_cached_bedrock_models() -> dict:
+    """Return the Bedrock model catalog, refreshing when the TTL has expired.
+
+    Overlapping refreshes share one Bedrock call. A failed refresh keeps the
+    previous catalog instead of replacing it with an empty or default-only list.
+    """
+    global bedrock_model_list, profile_metadata, _model_list_cached_at
+
+    now = time.time()
+    if bedrock_model_list and (now - _model_list_cached_at) < MODEL_LIST_CACHE_TTL:
+        return bedrock_model_list
+
+    with _model_list_lock:
+        now = time.time()
+        if bedrock_model_list and (now - _model_list_cached_at) < MODEL_LIST_CACHE_TTL:
+            return bedrock_model_list
+
+        try:
+            new_list, new_metadata = list_bedrock_models()
+            bedrock_model_list = new_list
+            profile_metadata = new_metadata
+            _model_list_cached_at = time.time()
+        except Exception as e:
+            logger.error("Unable to list models: %s", e)
+            if bedrock_model_list:
+                # Keep serving the last good catalog; leave the cache stale so
+                # the next request retries the Bedrock refresh.
+                return bedrock_model_list
+            bedrock_model_list = {DEFAULT_MODEL: {"modalities": ["TEXT", "IMAGE"]}}
+            profile_metadata = {}
+            _model_list_cached_at = 0.0
+
+        return bedrock_model_list
+
+
+# Initialize the model list at import time.
+try:
+    bedrock_model_list, profile_metadata = list_bedrock_models()
+    _model_list_cached_at = time.time()
+except Exception as e:
+    logger.error("Unable to list models at startup: %s", e)
+    bedrock_model_list = {DEFAULT_MODEL: {"modalities": ["TEXT", "IMAGE"]}}
+    profile_metadata = {}
+    _model_list_cached_at = 0.0
 
 
 class BedrockModel(BaseChatModel):
     def list_models(self) -> list[str]:
-        """Always refresh the latest model list"""
-        global bedrock_model_list
-        bedrock_model_list = list_bedrock_models()
-        return list(bedrock_model_list.keys())
+        """Return the cached model list, refreshing when the TTL has expired."""
+        return list(get_cached_bedrock_models().keys())
 
     def validate(self, chat_request: ChatRequest):
         """Perform basic validation on requests"""

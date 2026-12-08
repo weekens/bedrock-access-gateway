@@ -1,6 +1,7 @@
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Path
+from starlette.concurrency import run_in_threadpool
 
 from api.auth import api_key_auth
 from api.models.bedrock import BedrockModel
@@ -16,13 +17,17 @@ chat_model = BedrockModel()
 
 
 async def validate_model_id(model_id: str):
-    if model_id not in chat_model.list_models():
+    model_ids = await run_in_threadpool(chat_model.list_models)
+    if model_id not in model_ids:
         raise HTTPException(status_code=500, detail="Unsupported Model Id")
 
 
 @router.get("", response_model=Models)
 async def list_models():
-    model_list = [Model(id=model_id) for model_id in chat_model.list_models()]
+    # Bedrock catalog refresh is synchronous; keep it off the event loop so
+    # concurrent chat streams are not blocked while Open WebUI polls /models.
+    model_ids = await run_in_threadpool(chat_model.list_models)
+    model_list = [Model(id=model_id) for model_id in model_ids]
     return Models(data=model_list)
 
 

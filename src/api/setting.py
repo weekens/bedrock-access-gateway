@@ -16,6 +16,8 @@ DEFAULT_EMBEDDING_MODEL = os.environ.get("DEFAULT_EMBEDDING_MODEL", "cohere.embe
 ENABLE_CROSS_REGION_INFERENCE = os.environ.get("ENABLE_CROSS_REGION_INFERENCE", "true").lower() != "false"
 ENABLE_APPLICATION_INFERENCE_PROFILES = os.environ.get("ENABLE_APPLICATION_INFERENCE_PROFILES", "true").lower() != "false"
 ENABLE_PROMPT_CACHING = os.environ.get("ENABLE_PROMPT_CACHING", "false").lower() != "false"
+# How long GET /models may reuse the last successful Bedrock catalog before refreshing.
+MODEL_LIST_CACHE_TTL = int(os.environ.get("MODEL_LIST_CACHE_TTL", "300"))
 
 # Multimodal image inputs may reference a remote URL that the gateway fetches on
 # behalf of the caller. See api/image_url.py for the checks applied to that URL.
